@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>稳定版本地播放器</title>
+    <style>
+        /* --- 样式保持不变 --- */
+        body {
+            background-color: #121212;
+            color: #e0e0e0;
+            font-family: -apple-system, sans-serif;
+            margin: 0; padding: 0;
+            height: 100vh;
+            display: flex; flex-direction: column;
+            overflow: hidden;
+        }
+
+        #settingsBox {
+            background: #1e1e1e; padding: 10px;
+            border-bottom: 1px solid #333;
+            max-height: 150px; overflow-y: auto; flex-shrink: 0;
+        }
+        .file-row { margin-bottom: 8px; font-size: 12px; display: flex; align-items: center; }
+        .file-row label { width: 60px; color: #888; }
+        input[type="file"] { color: #aaa; width: 100%; }
+
+        #stageArea {
+            position: relative; width: 100%; height: 40%;
+            background: #000; flex-shrink: 0; overflow: hidden;
+        }
+        #coverImg { width: 100%; height: 100%; object-fit: contain; opacity: 0.7; }
+        
+        #floatingSub {
+            position: absolute; bottom: 10px; left: 50%;
+            transform: translateX(-50%);
+            background: rgba(0,0,0,0.6); padding: 8px 16px; border-radius: 20px;
+            color: #ff77aa; font-weight: bold; font-size: 16px;
+            pointer-events: auto; white-space: nowrap;
+            text-shadow: 1px 1px 2px black;
+            border: 1px solid rgba(255,255,255,0.2);
+            user-select: none; touch-action: none;
+        }
+
+        #lyricsList {
+            flex-grow: 1; overflow-y: auto;
+            background: #181818; padding: 10px 20px;
+            text-align: center; scroll-behavior: smooth;
+            border-top: 1px solid #333;
+            -webkit-overflow-scrolling: touch; 
+        }
+        .lrc-line {
+            padding: 12px 5px; color: #666; font-size: 14px;
+            cursor: pointer; transition: all 0.2s; border-radius: 4px;
+        }
+        .lrc-line.active {
+            color: #fff; font-size: 17px;
+            background: rgba(255, 119, 170, 0.15);
+            font-weight: bold; padding: 15px 5px;
+        }
+
+        #controlsBar {
+            background: #222; padding: 10px 15px 30px 15px;
+            flex-shrink: 0; border-top: 1px solid #333;
+        }
+        /* 增大进度条触摸区域，防止误触 */
+        input[type=range] { width: 100%; margin: 15px 0; accent-color: #ff77aa; height: 20px;}
+        
+        .btn-row { display: flex; justify-content: space-between; align-items: center; }
+        button { background: none; border: none; color: #ddd; font-size: 20px; padding: 10px; }
+        .play-btn { font-size: 36px; color: #ff77aa; width: 60px; }
+        .skip-btn { font-size: 14px; border: 1px solid #444; border-radius: 20px; color: #aaa; width: 60px;}
+        .info-row { display: flex; justify-content: space-between; font-size: 12px; color: #888; margin-bottom: 5px;}
+    </style>
+</head>
+<body>
+
+    <div id="settingsBox">
+        <div class="file-row"><label>🖼 封面</label><input type="file" id="imgIn" accept="image/*"></div>
+        <div class="file-row"><label>🎵 音频</label><input type="file" id="audioIn" accept=".wav,.mp3" multiple></div>
+        <div class="file-row"><label>📝 字幕</label><input type="file" id="vttIn" accept=".vtt" multiple></div>
+        <div style="color:#666; font-size:10px; margin-top:5px;">提示：文件名一致可自动匹配。</div>
+    </div>
+
+    <div id="stageArea">
+        < img id="coverImg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+        <div id="floatingSub" style="display:none;"></div>
+    </div>
+
+    <div id="lyricsList">
+        <div style="margin-top:50px; color:#444;">等待导入文件...</div>
+    </div>
+
+    <div id="controlsBar">
+        <div class="info-row"><span id="titleDisplay">未播放</span><span id="timeDisplay">00:00 / 00:00</span></div>
+        <input type="range" id="progressBar" value="0" step="0.1">
+        <div class="btn-row">
+            <button class="skip-btn" onclick="skipTime(-15)">↺ 15s</button>
+            <button onclick="prevTrack()">⏮</button>
+            <button class="play-btn" onclick="togglePlay()" id="playBtn">▶</button>
+            <button onclick="nextTrack()">⏭</button>
+            <button class="skip-btn" onclick="skipTime(15)">15s ↻</button>
+        </div>
+    </div>
+    <audio id="audio" style="display:none;"></audio>
+
+    <script>
+        const audio = document.getElementById('audio');
+        const lyricsList = document.getElementById('lyricsList');
+        const floatingSub = document.getElementById('floatingSub');
+        const coverImg = document.getElementById('coverImg');
+        const progressBar = document.getElementById('progressBar');
+        const playBtn = document.getElementById('playBtn');
+        const titleDisplay = document.getElementById('titleDisplay');
+        const timeDisplay = document.getElementById('timeDisplay');
+
+        let playlist = [], subtitles = [], currentIndex = -1;
+        
+        // 状态变量
+        let isUserScrolling = false; // 用户是否在翻歌词
+        let scrollTimeout = null;
+        let isSeeking = false; // 🔥 用户是否在拖动进度条
+
+        // --- 1. 歌词滚动优化 ---
+        lyricsList.addEventListener('touchstart', () => { isUserScrolling = true; if(scrollTimeout) clearTimeout(scrollTimeout); }, {passive: true});
+        lyricsList.addEventListener('touchend', () => { scrollTimeout = setTimeout(() => isUserScrolling = false, 3000); });
+
+        // --- 2. 进度条拖拽优化 (核心修复) ---
+        
+        // 手指按下/开始拖动：只标记状态，不改音频
+        const startSeek = () => { isSeeking = true; };
+        progressBar.addEventListener('touchstart', startSeek);
+        progressBar.addEventListener('mousedown', startSeek);
+
+        // 拖动过程中：只更新界面上的数字，不给音频发指令
+        progressBar.addEventListener('input', (e) => {
+            const val = e.target.value;
+            if (audio.duration) {
+                const previewTime = (val / 100) * audio.duration;
+                timeDisplay.innerText = fmt(previewTime) + " / " + fmt(audio.duration);
+            }
+        });
+
+        // 手指松开/改变结束：这时候才真正跳转音频
+        const endSeek = (e) => {
+            if (audio.duration) {
+                audio.currentTime = (e.target.value / 100) * audio.duration;
+            }
+            // 稍微延迟一点释放状态，防止界面跳变
+            setTimeout(() => { isSeeking = false; }, 100);
+        };
+        progressBar.addEventListener('change', endSeek);
+        progressBar.addEventListener('touchend', endSeek);
+
+
+        // --- 文件处理 ---
+        const audioIn = document.getElementById('audioIn');
+        const vttIn = document.getElementById('vttIn');
+        const imgIn = document.getElementById('imgIn');
+
+        imgIn.onchange = (e) => { if(e.target.files[0]) coverImg.src = URL.createObjectURL(e.target.files[0]); };
+
+        function refreshPlaylist() {
+            const audios = Array.from(audioIn.files);
+            const vtts = Array.from(vttIn.files);
+            if (!audios.length) return;
+
+            playlist = audios.map(a => {
+                const base = a.name.substring(0, a.name.lastIndexOf('.'));
+                const vtt = vtts.find(v => v.name.includes(base));
+                return { name: a.name, audio: a, vtt: vtt };
+            }).sort((a,b) => a.name.localeCompare(b.name));
+            if (playlist.length) loadTrack(0);
+        }
+        audioIn.onchange = refreshPlaylist;
+        vttIn.onchange = refreshPlaylist;
+
+        // --- 播放逻辑 ---
+        function loadTrack(index) {
+            if (index < 0 || index >= playlist.length) return;
+            currentIndex = index;
+            const item = playlist[index];
+            titleDisplay.innerText = item.name;
+            audio.src = URL.createObjectURL(item.audio);
+            
+            subtitles = [];
+            lyricsList.innerHTML = '<div style="padding:20px; color:#666;">加载中...</div>';
+            floatingSub.style.display = 'none';
+
+            if (item.vtt) {
+                const reader = new FileReader();
+                reader.onload = (e) => {
+                    parseVTT(e.target.result);
+                    renderLyricsUI();
+                    floatingSub.style.display = 'block';
+                    floatingSub.innerText = "";
+                };
+                reader.readAsText(item.vtt);
+            } else {
+                lyricsList.innerHTML = '<div style="padding:20px; color:#666;">无字幕文件</div>';
+            }
+            audio.load();
+            playBtn.innerText = "▶";
+        }
+
+        function parseVTT(text) {
+            const lines = text.split(/\r?\n/);
+            let i = 0;
+            while(i < lines.length) {
+                if (lines[i].includes('-->')) {
+                    const [startStr, endStr] = lines[i].split(' --> ');
+                    let content = "";
+                    i++;
+                    while(i < lines.length && lines[i].trim() !== "") {
+                        content += lines[i] + " ";
+                        i++;
+                    }
+                    subtitles.push({ start: parseTime(startStr), end: parseTime(endStr), text: content.trim() });
+                } else { i++; }
+            }
+        }
+        function parseTime(t) {
+            const p = t.trim().split(':');
+            if(p.length === 3) return parseInt(p[0])*3600 + parseInt(p[1])*60 + parseFloat(p[2]);
+            return parseInt(p[0])*60 + parseFloat(p[1]);
+        }
+
+        function renderLyricsUI() {
+            lyricsList.innerHTML = '';
+            subtitles.forEach((sub, idx) => {
+                const div = document.createElement('div');
+                div.className = 'lrc-line';
+                div.innerText = sub.text;
+                div.id = 'lrc-' + idx;
+                div.onclick = () => { audio.currentTime = sub.start; audio.play(); playBtn.innerText = "⏸"; };
+                lyricsList.appendChild(div);
+            });
+        }
+
+        function togglePlay() { audio.paused ? audio.play() : audio.pause(); playBtn.innerText = audio.paused ? "▶" : "⏸"; }
+        function skipTime(s) { audio.currentTime += s; }
+        function prevTrack() { if(currentIndex > 0) loadTrack(currentIndex - 1); }
+        function nextTrack() { if(currentIndex < playlist.length - 1) loadTrack(currentIndex + 1); }
+        audio.onended = nextTrack;
+
+        // --- 播放中更新 ---
+        audio.ontimeupdate = () => {
+            const t = audio.currentTime;
+            
+            // 🔥 只有当用户没在拖进度条时，才自动更新进度条
+            if (audio.duration && !isSeeking) {
+                progressBar.value = (t / audio.duration) * 100;
+                timeDisplay.innerText = fmt(t) + " / " + fmt(audio.duration);
+            }
+
+            const activeIdx = subtitles.findIndex(sub => t >= sub.start && t <= sub.end);
+            if (activeIdx !== -1) {
+                const sub = subtitles[activeIdx];
+                floatingSub.innerText = sub.text;
+                
+                document.querySelectorAll('.lrc-line').forEach(el => el.classList.remove('active'));
+                const activeEl = document.getElementById('lrc-' + activeIdx);
+                
+                if (activeEl) {
+                    activeEl.classList.add('active');
+                    if (!isUserScrolling) activeEl.scrollIntoView({behavior: "smooth", block: "center"});
+                }
+            }
+        };
+
+        function fmt(s) { const m = Math.floor(s/60), sec = Math.floor(s%60); return `${m}:${sec<10?'0'+sec:sec}`; }
+
+        // --- 悬浮字幕拖拽 ---
+        let isDrag = false;
+        floatingSub.addEventListener('touchstart', (e) => {
+            isDrag = true;
+            const touch = e.touches[0];
+            const rect = floatingSub.getBoundingClientRect();
+            floatingSub.dataset.offsetX = touch.clientX - rect.left;
+            floatingSub.dataset.offsetY = touch.clientY - rect.top;
+        }, {passive: false});
+        document.addEventListener('touchmove', (e) => {
+            if (!isDrag) return;
+            e.preventDefault();
+            const touch = e.touches[0];
+            floatingSub.style.position = 'fixed';
+            floatingSub.style.left = (touch.clientX - floatingSub.dataset.offsetX) + 'px';
+            floatingSub.style.top = (touch.clientY - floatingSub.dataset.offsetY) + 'px';
+            floatingSub.style.transform = 'none';
+        }, {passive: false});
+        document.addEventListener('touchend', () => isDrag = false);
+
+    </script>
+</body>
+</html>
